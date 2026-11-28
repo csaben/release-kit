@@ -1,0 +1,190 @@
+# Reusable release workflow for tools.clarksaben.com.
+#
+# Caller: build each target in its own job, upload its files with
+#   actions/upload-artifact, name: target-<target>   (e.g. target-chrome, target-macos)
+# then call this workflow with `secrets: inherit`. See README.md.
+name: publish
+
+on:
+  workflow_call:
+    inputs:
+      tool-file:
+        description: Path to tool.toml in the caller repo
+        type: string
+        default: tool.toml
+      version:
+        description: Version to publish (default = tag name without the leading v)
+        type: string
+        default: ""
+      bucket:
+        type: string
+        default: clarksaben-tools
+      dry-run:
+        description: Build the index and print it, upload nothing
+        type: boolean
+        default: false
+      overwrite:
+        description: Allow re-publishing a version that already exists
+        type: boolean
+        default: false
+    secrets:
+      CLOUDFLARE_API_TOKEN:
+        required: false
+      CLOUDFLARE_ACCOUNT_ID:
+        required: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    # one publish at a time per tool repo; index.json is read-modify-write
+    concurrency:
+      group: release-kit-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: target-*
+          path: dist
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Publish to R2
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          TOOL_FILE: ${{ inputs.tool-file }}
+          VERSION: ${{ inputs.version }}
+          BUCKET: ${{ inputs.bucket }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          OVERWRITE: ${{ inputs.overwrite }}
+          REF_NAME: ${{ github.ref_name }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+        shell: python3 {0}
+        run: |
+          import datetime, hashlib, json, mimetypes, os, pathlib, re, subprocess, sys, tempfile, tomllib
+
+          env = os.environ
+          dry = env["DRY_RUN"] == "true"
+          bucket = env["BUCKET"]
+
+          def die(msg):
+              print(f"::error::{msg}"); sys.exit(1)
+
+          if not dry and not (env.get("CLOUDFLARE_API_TOKEN") and env.get("CLOUDFLARE_ACCOUNT_ID")):
+              die("CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID secrets are required (pass secrets: inherit)")
+
+          tool = tomllib.loads(pathlib.Path(env["TOOL_FILE"]).read_text())
+          name = tool.get("name", "")
+          if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+              die(f"tool.toml name must be a lowercase slug, got {name!r}")
+          for k in ("title", "tagline"):
+              if not tool.get(k):
+                  die(f"tool.toml is missing {k}")
+          declared = tool.get("targets", {})
+
+          version = env["VERSION"] or re.sub(r"^v", "", env["REF_NAME"])
+          if not re.fullmatch(r"\d+\.\d+\.\d+([-.+][0-9A-Za-z.-]+)?", version):
+              die(f"version {version!r} is not semver (push a tag like v1.2.3 or pass version)")
+
+          wr = ["npx", "--yes", "wrangler@4"]
+
+          def put(key, path, cache, ctype=None):
+              ctype = ctype or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+              print(f"  put {key}  ({ctype})")
+              if dry:
+                  return
+              subprocess.run(wr + ["r2", "object", "put", f"{bucket}/{key}", "--file", str(path),
+                                   "--content-type", ctype, "--cache-control", cache, "--remote"], check=True)
+
+          def get_json(key):
+              if dry and not env.get("CLOUDFLARE_API_TOKEN"):
+                  return None
+              r = subprocess.run(wr + ["r2", "object", "get", f"{bucket}/{key}", "--pipe", "--remote"],
+                                 capture_output=True, text=True)
+              if r.returncode == 0:
+                  return json.loads(r.stdout)
+              if "specified key does not exist" in r.stderr:
+                  return None
+              die(f"could not read {key} (refusing to overwrite it):\n{r.stderr[-2000:]}")
+
+          # files per target, from the downloaded artifacts
+          dist = pathlib.Path("dist")
+          dirs = sorted(d for d in dist.glob("target-*") if d.is_dir()) if dist.exists() else []
+          if not dirs:
+              die("no target-* artifacts found; upload each build with actions/upload-artifact name: target-<target>")
+          prefix = f"tools/{name}/{version}"
+          files = {}
+          for d in dirs:
+              target = d.name.removeprefix("target-")
+              if target not in declared:
+                  die(f"artifact target-{target} has no [targets.{target}] section in tool.toml")
+              out = []
+              for f in sorted(p for p in d.rglob("*") if p.is_file()):
+                  rel = f.relative_to(d).as_posix()
+                  out.append({"name": rel, "path": f"{prefix}/{target}/{rel}", "size": f.stat().st_size,
+                              "sha256": hashlib.sha256(f.read_bytes()).hexdigest()})
+              if not out:
+                  die(f"artifact target-{target} is empty")
+              files[target] = out
+
+          index = get_json("tools/index.json") or {"tools": []}
+          entry = next((t for t in index["tools"] if t["name"] == name), None)
+          versions = [v for v in (entry or {}).get("versions", []) if v["version"] != version]
+          if entry and len(versions) != len(entry.get("versions", [])) and env["OVERWRITE"] != "true":
+              die(f"{name} {version} is already published; bump the version or pass overwrite: true")
+
+          print(f"Publishing {name} {version}: " + ", ".join(f"{t} ({len(f)} file(s))" for t, f in files.items()))
+          for target, fs in files.items():
+              for f in fs:
+                  put(f["path"], dist / f"target-{target}" / f["name"], "public, max-age=31536000, immutable")
+
+          icon = None
+          if tool.get("icon"):
+              src = pathlib.Path(tool["icon"])
+              if not src.is_file():
+                  die(f"icon {src} not found in the repo")
+              icon = f"tools/{name}/icon{src.suffix}"
+              put(icon, src, "public, max-age=300")
+
+          date = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+          release = {"version": version, "date": date, "files": files}
+          versions.append(release)
+          def key(v):  # 1.2.3 > 1.2.3-beta > 1.2.2
+              m = re.match(r"(\d+)\.(\d+)\.(\d+)(.*)", v["version"])
+              return (*map(int, m.groups()[:3]), m.group(4) == "", m.group(4))
+          versions.sort(key=key, reverse=True)
+          latest = versions[0]
+
+          new = {
+              "name": name,
+              "title": tool["title"],
+              "tagline": tool["tagline"],
+              "description": tool.get("description", ""),
+              "icon": icon,
+              "repo": tool.get("repo") or env["REPO_URL"],
+              "price_usd": tool.get("price_usd", 0),
+              "notes": tool.get("notes", []),
+              "targets": declared,
+              "latest": latest["version"],
+              "updated": date,
+              "versions": versions,
+          }
+          index["tools"] = sorted([t for t in index["tools"] if t["name"] != name] + [new], key=lambda t: t["name"])
+          index["updated"] = date
+
+          tmp = pathlib.Path(tempfile.mkdtemp())
+          (tmp / "latest.json").write_text(json.dumps({"name": name, **latest}, indent=2))
+          (tmp / "index.json").write_text(json.dumps(index, indent=2))
+          put(f"tools/{name}/latest.json", tmp / "latest.json", "no-cache", "application/json")
+          put("tools/index.json", tmp / "index.json", "no-cache", "application/json")
+
+          print(json.dumps(new, indent=2))
+          with open(env["GITHUB_STEP_SUMMARY"], "a") as s:
+              s.write(f"## {name} {version}{' (dry run)' if dry else ''}\n\n")
+              for target, fs in files.items():
+                  for f in fs:
+                      s.write(f"- `{target}`: `{f['path']}` ({f['size']} bytes)\n")
